@@ -1,287 +1,278 @@
-import { dfsPost } from "./client";
+import { cachedClean, dfsPost, type CacheEntry } from "./client";
 import type * as R from "./raw";
 import type {
-  BacklinkProfile, Competitor, Ctx, DomainOverview, GapKeyword, Intent, KeywordRow, MarketReport, Meta,
-  RankedKeyword, SerpAnalysis, ShareOfVoice, TrendData,
+  BacklinkProfile, Competitor, Ctx, DomainOverview, GapKeyword, KeywordRow, MarketReport, Meta, RankedKeyword,
+  SerpAnalysis, ShareOfVoice, TrendData, WarehouseBatch,
 } from "./types";
+import {
+  cleanBacklinks, cleanCompetitors, cleanDomainOverview, cleanGap, cleanKeywordList, cleanRankedKeywords, cleanSerp,
+  cleanShareOfVoice, cleanTrends, toKeywordRow, type CleanKeyword,
+} from "../pipeline/clean";
+import type { QualitySnapshot } from "../pipeline/quality";
 
-type WithMeta<T> = { data: T; meta: Meta };
-
-function mergeMeta(...metas: Meta[]): Meta {
-  return {
-    cost: metas.reduce((s, m) => s + m.cost, 0),
-    cached: metas.every((m) => m.cached),
-    mock: metas.some((m) => m.mock),
-  };
-}
+/** Résultat d'un service : données propres pour l'UI + rapport qualité + lots pour l'entrepôt. */
+export type Result<D> = { data: D; meta: Meta; quality: QualitySnapshot[]; sinks: WarehouseBatch[] };
 
 function loc(ctx: Ctx) {
   return { location_code: ctx.location, language_code: ctx.language };
 }
 
-const INTENTS = new Set(["informational", "navigational", "commercial", "transactional"]);
+function ctxCols(ctx: Ctx) {
+  return { location_code: ctx.location, language_code: ctx.language };
+}
 
-function toKeywordRow(k: R.RawLabsKeyword): KeywordRow {
-  const info = k.keyword_info;
-  const months = [...(info?.monthly_searches ?? [])]
-    .sort((a, b) => a.year - b.year || a.month - b.month)
-    .slice(-12)
-    .map((m) => m.search_volume ?? 0);
-  const intent = k.search_intent_info?.main_intent ?? null;
+function toResult<D>(e: CacheEntry<D> & { cached: boolean; mock: boolean }): Result<D> {
+  return { data: e.data, meta: { cost: e.cost, cached: e.cached, mock: e.mock }, quality: e.quality, sinks: e.cached ? [] : e.sinks };
+}
+
+export function combine<D>(data: D, ...parts: Result<unknown>[]): Result<D> {
   return {
-    keyword: k.keyword,
-    volume: info?.search_volume ?? 0,
-    cpc: info?.cpc ?? null,
-    competition: info?.competition ?? null,
-    difficulty: k.keyword_properties?.keyword_difficulty ?? null,
-    intent: intent && INTENTS.has(intent) ? (intent as Intent) : null,
-    trend: months,
+    data,
+    meta: {
+      cost: parts.reduce((s, p) => s + p.meta.cost, 0),
+      cached: parts.every((p) => p.meta.cached),
+      mock: parts.some((p) => p.meta.mock),
+    },
+    quality: parts.flatMap((p) => p.quality),
+    sinks: parts.flatMap((p) => p.sinks),
   };
 }
 
-function positionBuckets(m: R.RawOrganicMetrics = {}) {
-  return [
-    { label: "1", count: m.pos_1 ?? 0 },
-    { label: "2–3", count: m.pos_2_3 ?? 0 },
-    { label: "4–10", count: m.pos_4_10 ?? 0 },
-    { label: "11–20", count: m.pos_11_20 ?? 0 },
-    { label: "21–50", count: (m.pos_21_30 ?? 0) + (m.pos_31_40 ?? 0) + (m.pos_41_50 ?? 0) },
-    {
-      label: "51–100",
-      count: (m.pos_51_60 ?? 0) + (m.pos_61_70 ?? 0) + (m.pos_71_80 ?? 0) + (m.pos_81_90 ?? 0) + (m.pos_91_100 ?? 0),
-    },
-  ];
+function keywordSinkRows(rows: CleanKeyword[], ctx: Ctx, source: string, seed: string | null) {
+  return rows.map((k) => ({
+    ...ctxCols(ctx),
+    keyword: k.keyword,
+    volume: k.volume,
+    cpc: k.cpc,
+    competition: k.competition,
+    competition_level: k.competitionLevel,
+    difficulty: k.difficulty,
+    intent: k.intent,
+    monthly_searches: k.monthly.map((m) => ({ month: m.month, volume: m.volume })),
+    source,
+    seed,
+  }));
 }
 
 // ---------- Mots-clés ----------
 
-export async function keywordIdeas(seeds: string[], ctx: Ctx, limit = 100): Promise<WithMeta<KeywordRow[]>> {
-  const r = await dfsPost<R.RawKeywordList>("/dataforseo_labs/google/keyword_ideas/live", {
-    keywords: seeds.slice(0, 20),
-    ...loc(ctx),
-    limit,
-    include_serp_info: false,
-    order_by: ["keyword_info.search_volume,desc"],
+async function keywordIdeasClean(seeds: string[], ctx: Ctx, limit: number) {
+  const task = { keywords: seeds.slice(0, 20), ...loc(ctx), limit, include_serp_info: false, order_by: ["keyword_info.search_volume,desc"] };
+  return cachedClean<CleanKeyword[]>("keyword_ideas", task, async () => {
+    const r = await dfsPost<R.RawKeywordList>("/dataforseo_labs/google/keyword_ideas/live", task);
+    const { rows, quality } = cleanKeywordList(r.result);
+    return { data: rows, quality: [quality], cost: r.cost, sinks: [{ table: "keyword_metrics", rows: keywordSinkRows(rows, ctx, "keyword_ideas", seeds.join(", ")) }] };
   });
-  const rows = (r.result.items ?? []).map(toKeywordRow);
-  return { data: rows, meta: r };
 }
 
-export async function keywordOverview(keywords: string[], ctx: Ctx): Promise<WithMeta<KeywordRow[]>> {
-  const r = await dfsPost<R.RawKeywordList>("/dataforseo_labs/google/keyword_overview/live", {
-    keywords: keywords.slice(0, 700),
-    ...loc(ctx),
+export async function keywordIdeas(seeds: string[], ctx: Ctx, limit = 100): Promise<Result<KeywordRow[]>> {
+  const r = toResult(await keywordIdeasClean(seeds, ctx, limit));
+  return { ...r, data: r.data.map(toKeywordRow) };
+}
+
+export async function keywordOverview(keywords: string[], ctx: Ctx): Promise<Result<KeywordRow[]>> {
+  const task = { keywords: keywords.slice(0, 700), ...loc(ctx) };
+  const e = await cachedClean<CleanKeyword[]>("keyword_overview", task, async () => {
+    const r = await dfsPost<R.RawKeywordList>("/dataforseo_labs/google/keyword_overview/live", task);
+    const { rows, quality } = cleanKeywordList(r.result);
+    return { data: rows, quality: [quality], cost: r.cost, sinks: [{ table: "keyword_metrics", rows: keywordSinkRows(rows, ctx, "keyword_overview", null) }] };
   });
-  return { data: (r.result.items ?? []).map(toKeywordRow), meta: r };
+  const r = toResult(e);
+  return { ...r, data: r.data.map(toKeywordRow) };
 }
 
 // ---------- Domaines ----------
 
-export async function domainOverview(target: string, ctx: Ctx): Promise<WithMeta<DomainOverview>> {
-  const r = await dfsPost<R.RawDomainRankOverview>("/dataforseo_labs/google/domain_rank_overview/live", { target, ...loc(ctx) });
-  const m = r.result.items?.[0]?.metrics;
-  const o = m?.organic ?? {};
-  const p = m?.paid ?? {};
-  return {
-    data: {
-      target,
-      organicKeywords: o.count ?? 0,
-      organicTraffic: o.etv ?? 0,
-      trafficValue: o.estimated_paid_traffic_cost ?? 0,
-      paidKeywords: p.count ?? 0,
-      paidTraffic: p.etv ?? 0,
-      positions: positionBuckets(o),
-      movement: { new: o.is_new ?? 0, up: o.is_up ?? 0, down: o.is_down ?? 0, lost: o.is_lost ?? 0 },
-    },
-    meta: r,
-  };
+export async function domainOverview(target: string, ctx: Ctx): Promise<Result<DomainOverview>> {
+  const task = { target, ...loc(ctx) };
+  return toResult(
+    await cachedClean<DomainOverview>("domain_rank_overview", task, async () => {
+      const r = await dfsPost<R.RawDomainRankOverview>("/dataforseo_labs/google/domain_rank_overview/live", task);
+      const { overview: o, quality } = cleanDomainOverview(r.result, target);
+      const b = Object.fromEntries(o.positions.map((p, i) => [["pos_1", "pos_2_3", "pos_4_10", "pos_11_20", "pos_21_50", "pos_51_100"][i], p.count]));
+      return {
+        data: o,
+        quality: [quality],
+        cost: r.cost,
+        sinks: quality.rowsOut
+          ? [{
+              table: "domain_metrics",
+              rows: [{
+                ...ctxCols(ctx), domain: target, organic_keywords: o.organicKeywords, organic_traffic: o.organicTraffic, traffic_value: o.trafficValue,
+                paid_keywords: o.paidKeywords, paid_traffic: o.paidTraffic, ...b,
+                keywords_new: o.movement.new, keywords_up: o.movement.up, keywords_down: o.movement.down, keywords_lost: o.movement.lost,
+              }],
+            }]
+          : [],
+      };
+    }),
+  );
 }
 
-export async function rankedKeywords(target: string, ctx: Ctx, limit = 100): Promise<WithMeta<RankedKeyword[]>> {
-  const r = await dfsPost<R.RawRankedKeywords>("/dataforseo_labs/google/ranked_keywords/live", {
-    target,
-    ...loc(ctx),
-    limit,
-    order_by: ["ranked_serp_element.serp_item.etv,desc"],
-  });
-  const rows = (r.result.items ?? []).map((it) => {
-    const k = toKeywordRow(it.keyword_data);
-    const s = it.ranked_serp_element.serp_item;
-    return {
-      keyword: k.keyword,
-      position: s.rank_group,
-      url: s.url,
-      volume: k.volume,
-      difficulty: k.difficulty,
-      cpc: k.cpc,
-      traffic: s.etv ?? 0,
-      intent: k.intent,
-    };
-  });
-  return { data: rows, meta: r };
+export async function rankedKeywords(target: string, ctx: Ctx, limit = 100): Promise<Result<RankedKeyword[]>> {
+  const task = { target, ...loc(ctx), limit, order_by: ["ranked_serp_element.serp_item.etv,desc"] };
+  return toResult(
+    await cachedClean<RankedKeyword[]>("ranked_keywords", task, async () => {
+      const r = await dfsPost<R.RawRankedKeywords>("/dataforseo_labs/google/ranked_keywords/live", task);
+      const { rows, quality } = cleanRankedKeywords(r.result, target);
+      return {
+        data: rows.map(({ keywordData: _k, rankAbsolute: _r, ...x }) => x),
+        quality: [quality],
+        cost: r.cost,
+        sinks: [
+          { table: "domain_rankings", rows: rows.map((x) => ({ ...ctxCols(ctx), domain: target, keyword: x.keyword, position: x.position, rank_absolute: x.rankAbsolute, url: x.url, traffic: x.traffic, volume: x.keywordData.volume })) },
+          { table: "keyword_metrics", rows: keywordSinkRows(rows.map((x) => x.keywordData), ctx, "ranked_keywords", target) },
+        ],
+      };
+    }),
+  );
 }
 
-export async function competitors(target: string, ctx: Ctx, limit = 20): Promise<WithMeta<Competitor[]>> {
-  const r = await dfsPost<R.RawCompetitorsDomain>("/dataforseo_labs/google/competitors_domain/live", {
-    target,
-    ...loc(ctx),
-    limit: limit + 1,
-    exclude_top_domains: true,
-  });
-  const rows = (r.result.items ?? [])
-    .filter((c) => c.domain !== target)
-    .slice(0, limit)
-    .map((c) => ({
-      domain: c.domain,
-      intersections: c.intersections,
-      avgPosition: c.avg_position,
-      organicTraffic: c.full_domain_metrics?.organic?.etv ?? c.metrics?.organic?.etv ?? 0,
-      organicKeywords: c.full_domain_metrics?.organic?.count ?? c.metrics?.organic?.count ?? 0,
-    }));
-  return { data: rows, meta: r };
+export async function competitors(target: string, ctx: Ctx, limit = 20): Promise<Result<Competitor[]>> {
+  const task = { target, ...loc(ctx), limit: limit + 1, exclude_top_domains: true };
+  return toResult(
+    await cachedClean<Competitor[]>("competitors_domain", task, async () => {
+      const r = await dfsPost<R.RawCompetitorsDomain>("/dataforseo_labs/google/competitors_domain/live", task);
+      const { rows, quality } = cleanCompetitors(r.result, target, limit);
+      return {
+        data: rows,
+        quality: [quality],
+        cost: r.cost,
+        sinks: [{ table: "competitor_overlaps", rows: rows.map((c) => ({ ...ctxCols(ctx), domain: target, competitor: c.domain, intersections: c.intersections, avg_position: c.avgPosition, organic_traffic: c.organicTraffic, organic_keywords: c.organicKeywords })) }],
+      };
+    }),
+  );
 }
 
 /** Mots-clés sur lesquels `competitor` est positionné et pas `target`. */
-export async function keywordGap(target: string, competitor: string, ctx: Ctx, limit = 100): Promise<WithMeta<GapKeyword[]>> {
-  const r = await dfsPost<R.RawDomainIntersection>("/dataforseo_labs/google/domain_intersection/live", {
-    target1: competitor,
-    target2: target,
-    ...loc(ctx),
-    intersections: false,
-    limit,
-    order_by: ["keyword_data.keyword_info.search_volume,desc"],
-  });
-  const rows = (r.result.items ?? []).map((it) => ({
-    ...toKeywordRow(it.keyword_data),
-    competitorPosition: it.first_domain_serp_element?.rank_group ?? null,
-    competitorUrl: it.first_domain_serp_element?.url ?? null,
-    yourPosition: it.second_domain_serp_element?.rank_group ?? null,
-  }));
-  return { data: rows, meta: r };
+export async function keywordGap(target: string, competitor: string, ctx: Ctx, limit = 100): Promise<Result<GapKeyword[]>> {
+  const task = { target1: competitor, target2: target, ...loc(ctx), intersections: false, limit, order_by: ["keyword_data.keyword_info.search_volume,desc"] };
+  return toResult(
+    await cachedClean<GapKeyword[]>("domain_intersection", task, async () => {
+      const r = await dfsPost<R.RawDomainIntersection>("/dataforseo_labs/google/domain_intersection/live", task);
+      const { rows, quality } = cleanGap(r.result);
+      return {
+        data: rows,
+        quality: [quality],
+        cost: r.cost,
+        sinks: [{ table: "keyword_gaps", rows: rows.map((k) => ({ ...ctxCols(ctx), domain: target, competitor, keyword: k.keyword, competitor_position: k.competitorPosition, competitor_url: k.competitorUrl, your_position: k.yourPosition, volume: k.volume, difficulty: k.difficulty, cpc: k.cpc, intent: k.intent })) }],
+      };
+    }),
+  );
 }
 
 // ---------- SERP ----------
 
-export async function serpAnalysis(keyword: string, ctx: Ctx, depth = 20, device: "desktop" | "mobile" = "desktop"): Promise<WithMeta<SerpAnalysis>> {
-  const r = await dfsPost<R.RawSerp>("/serp/google/organic/live/advanced", { keyword, ...loc(ctx), depth, device });
+function serpSink(s: SerpAnalysis, ctx: Ctx, device: string): WarehouseBatch {
   return {
-    data: {
-      keyword,
-      resultsCount: r.result.se_results_count ?? 0,
-      features: (r.result.item_types ?? []).filter((t) => t !== "organic"),
-      items: (r.result.items ?? []).map((i) => ({
-        position: i.rank_absolute,
-        type: i.type,
-        domain: i.domain ?? null,
-        title: i.title ?? null,
-        url: i.url ?? null,
-        description: i.description ?? null,
-      })),
-    },
-    meta: r,
+    table: "serp_results",
+    rows: s.items.map((i) => ({ ...ctxCols(ctx), keyword: s.keyword, device, position: i.position, rank_group: i.rankGroup, type: i.type, domain: i.domain, url: i.url, title: i.title, description: i.description, results_count: s.resultsCount })),
   };
 }
 
-/** Positions organiques (rank_group) d'une liste de domaines sur un mot-clé, top 100. */
+export async function serpAnalysis(keyword: string, ctx: Ctx, depth = 20, device: "desktop" | "mobile" = "desktop"): Promise<Result<SerpAnalysis>> {
+  const task = { keyword, ...loc(ctx), depth, device };
+  return toResult(
+    await cachedClean<SerpAnalysis>("serp_organic", task, async () => {
+      const r = await dfsPost<R.RawSerp>("/serp/google/organic/live/advanced", task);
+      const { serp, quality } = cleanSerp(r.result, keyword);
+      return { data: serp, quality: [quality], cost: r.cost, sinks: [serpSink(serp, ctx, device)] };
+    }),
+  );
+}
+
+/** Positions organiques d'une liste de domaines sur un mot-clé, top 100 (jamais mis en cache). */
 export async function checkRanks(keyword: string, domains: string[], ctx: Ctx) {
-  const r = await dfsPost<R.RawSerp>(
-    "/serp/google/organic/live/advanced",
-    { keyword, ...loc(ctx), depth: 100 },
+  const task = { keyword, ...loc(ctx), depth: 100 };
+  const e = await cachedClean<Record<string, { position: number | null; url: string | null }>>(
+    "rank_check",
+    task,
+    async () => {
+      const r = await dfsPost<R.RawSerp>("/serp/google/organic/live/advanced", task);
+      const { serp, quality } = cleanSerp(r.result, keyword);
+      const organic = serp.items.filter((i) => i.type === "organic");
+      const out: Record<string, { position: number | null; url: string | null }> = {};
+      for (const d of domains) {
+        const hit = organic.find((i) => i.domain === d || i.domain?.endsWith(`.${d}`));
+        out[d] = { position: hit?.rankGroup ?? null, url: hit?.url ?? null };
+      }
+      return { data: out, quality: [quality], cost: r.cost, sinks: [serpSink(serp, ctx, "desktop")] };
+    },
     { cache: false },
   );
-  const organic = (r.result.items ?? []).filter((i) => i.type === "organic");
-  const out: Record<string, { position: number | null; url: string | null }> = {};
-  for (const d of domains) {
-    const hit = organic.find((i) => i.domain === d || i.domain?.endsWith(`.${d}`));
-    out[d] = { position: hit?.rank_group ?? null, url: hit?.url ?? null };
-  }
-  return { data: out, meta: r as Meta };
+  return toResult(e);
 }
 
 // ---------- Backlinks ----------
 
-export async function backlinkProfile(target: string): Promise<WithMeta<BacklinkProfile>> {
-  const [s, rd] = await Promise.all([
-    dfsPost<R.RawBacklinksSummary>("/backlinks/summary/live", { target, include_subdomains: true }),
-    dfsPost<R.RawReferringDomains>("/backlinks/referring_domains/live", { target, limit: 25, order_by: ["rank,desc"] }),
-  ]);
-  const x = s.result;
-  const toList = (o: Record<string, number> | undefined) =>
-    Object.entries(o ?? {}).sort((a, b) => b[1] - a[1]);
-  return {
-    data: {
-      target,
-      rank: x.rank ?? 0,
-      backlinks: x.backlinks ?? 0,
-      referringDomains: x.referring_domains ?? 0,
-      referringIps: x.referring_ips ?? 0,
-      brokenBacklinks: x.broken_backlinks ?? 0,
-      spamScore: x.backlinks_spam_score ?? 0,
-      nofollowDomains: x.referring_domains_nofollow ?? 0,
-      linkTypes: toList(x.referring_links_types).map(([type, count]) => ({ type, count })),
-      tlds: toList(x.referring_links_tld).slice(0, 8).map(([tld, count]) => ({ tld, count })),
-      topReferrers: (rd.result.items ?? []).map((i) => ({
-        domain: i.domain,
-        rank: i.rank,
-        backlinks: i.backlinks,
-        firstSeen: i.first_seen ?? null,
-      })),
-    },
-    meta: mergeMeta(s, rd),
-  };
+export async function backlinkProfile(target: string): Promise<Result<BacklinkProfile>> {
+  const s = { target, include_subdomains: true };
+  const rd = { target, limit: 25, order_by: ["rank,desc"] };
+  return toResult(
+    await cachedClean<BacklinkProfile>("backlinks", { s, rd }, async () => {
+      const [a, b] = await Promise.all([
+        dfsPost<R.RawBacklinksSummary>("/backlinks/summary/live", s),
+        dfsPost<R.RawReferringDomains>("/backlinks/referring_domains/live", rd),
+      ]);
+      const { profile: p, quality } = cleanBacklinks(a.result, b.result, target);
+      return {
+        data: p,
+        quality: [quality],
+        cost: a.cost + b.cost,
+        sinks: [
+          { table: "backlink_profiles", rows: [{ domain: target, rank: p.rank, backlinks: p.backlinks, referring_domains: p.referringDomains, referring_ips: p.referringIps, broken_backlinks: p.brokenBacklinks, spam_score: p.spamScore, nofollow_domains: p.nofollowDomains }] },
+          { table: "referring_domains", rows: p.topReferrers.map((t) => ({ domain: target, referring_domain: t.domain, rank: t.rank, backlinks: t.backlinks, first_seen: t.firstSeen })) },
+        ],
+      };
+    }),
+  );
 }
 
 // ---------- Tendances ----------
 
-export async function trends(keywords: string[], ctx: Ctx, timeRange = "past_12_months"): Promise<WithMeta<TrendData>> {
-  const r = await dfsPost<R.RawTrends>("/keywords_data/google_trends/explore/live", {
-    keywords: keywords.slice(0, 5),
-    location_code: ctx.location,
-    language_code: ctx.language,
-    time_range: timeRange,
-    type: "web",
-  });
-  const graph = r.result.items?.find((i) => i.type === "google_trends_graph");
-  return {
-    data: {
-      keywords: graph?.keywords ?? keywords,
-      points: (graph?.data ?? []).filter((d) => !d.missing_data).map((d) => ({ date: d.date_from, values: d.values })),
-      averages: graph?.averages ?? [],
-    },
-    meta: r,
-  };
+export async function trends(keywords: string[], ctx: Ctx, timeRange = "past_12_months"): Promise<Result<TrendData>> {
+  const task = { keywords: keywords.slice(0, 5), location_code: ctx.location, language_code: ctx.language, time_range: timeRange, type: "web" };
+  return toResult(
+    await cachedClean<TrendData>("google_trends", task, async () => {
+      const r = await dfsPost<R.RawTrends>("/keywords_data/google_trends/explore/live", task);
+      const { trend, quality } = cleanTrends(r.result, keywords);
+      return {
+        data: trend,
+        quality: [quality],
+        cost: r.cost,
+        sinks: [{
+          table: "search_trends",
+          rows: trend.points.flatMap((p) => trend.keywords.map((k, i) => ({ ...ctxCols(ctx), keyword: k, date: p.date, value: p.values[i], time_range: timeRange, compared_with: trend.keywords.filter((x) => x !== k) }))),
+        }],
+      };
+    }),
+  );
 }
 
 // ---------- Rapport de marché ----------
 
-export async function serpShareOfVoice(keywords: string[], ctx: Ctx, limit = 15): Promise<WithMeta<ShareOfVoice[]>> {
-  const r = await dfsPost<R.RawSerpCompetitors>("/dataforseo_labs/google/serp_competitors/live", {
-    keywords: keywords.slice(0, 200),
-    ...loc(ctx),
-    limit,
-    item_types: ["organic"],
-  });
-  const items = r.result.items ?? [];
-  const totalVis = items.reduce((s, i) => s + (i.visibility ?? 0), 0) || 1;
-  return {
-    data: items.map((i) => ({
-      domain: i.domain,
-      visibility: i.visibility ?? 0,
-      share: (i.visibility ?? 0) / totalVis,
-      traffic: i.etv ?? 0,
-      keywords: i.keywords_count ?? 0,
-      avgPosition: i.avg_position ?? 0,
-    })),
-    meta: r,
-  };
+export async function serpShareOfVoice(keywords: string[], ctx: Ctx, seed: string, limit = 15): Promise<Result<ShareOfVoice[]>> {
+  const task = { keywords: keywords.slice(0, 200), ...loc(ctx), limit, item_types: ["organic"] };
+  return toResult(
+    await cachedClean<ShareOfVoice[]>("serp_competitors", task, async () => {
+      const r = await dfsPost<R.RawSerpCompetitors>("/dataforseo_labs/google/serp_competitors/live", task);
+      const { rows, quality } = cleanShareOfVoice(r.result);
+      return {
+        data: rows,
+        quality: [quality],
+        cost: r.cost,
+        sinks: [{ table: "serp_share_of_voice", rows: rows.map((s) => ({ ...ctxCols(ctx), seed, domain: s.domain, visibility: s.visibility, share: s.share, traffic: s.traffic, keywords: s.keywords, avg_position: s.avgPosition, keywords_analyzed: task.keywords.length })) }],
+      };
+    }),
+  );
 }
 
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
 
-export async function marketReport(seed: string, ctx: Ctx): Promise<WithMeta<MarketReport>> {
+export async function marketReport(seed: string, ctx: Ctx): Promise<Result<MarketReport>> {
   const ideas = await keywordIdeas([seed], ctx, 200);
   const rows = ideas.data;
-  const sov = await serpShareOfVoice(rows.slice(0, 100).map((r) => r.keyword).concat(rows.length ? [] : [seed]), ctx);
+  const sov = await serpShareOfVoice(rows.length ? rows.slice(0, 100).map((r) => r.keyword) : [seed], ctx, seed);
 
   const volume = rows.reduce((s, r) => s + r.volume, 0);
   const withCpc = rows.filter((r) => r.cpc != null);
@@ -303,7 +294,7 @@ export async function marketReport(seed: string, ctx: Ctx): Promise<WithMeta<Mar
     { band: "Très difficile (70+)", min: 70, max: 100 },
   ];
 
-  // Saisonnalité agrégée : somme des volumes mensuels de tous les mots-clés, sur 12 mois.
+  // Saisonnalité agrégée sur les 12 derniers mois disponibles.
   const now = new Date();
   const seasonality = Array.from({ length: 12 }, (_, i) => {
     const d = new Date(now.getFullYear(), now.getMonth() - 12 + i, 1);
@@ -321,8 +312,8 @@ export async function marketReport(seed: string, ctx: Ctx): Promise<WithMeta<Mar
     .slice(0, 15)
     .map((x) => x.r);
 
-  return {
-    data: {
+  return combine<MarketReport>(
+    {
       seed,
       totals: {
         keywords: rows.length,
@@ -341,6 +332,7 @@ export async function marketReport(seed: string, ctx: Ctx): Promise<WithMeta<Mar
       shareOfVoice: sov.data,
       seasonality,
     },
-    meta: mergeMeta(ideas.meta, sov.meta),
-  };
+    ideas,
+    sov,
+  );
 }

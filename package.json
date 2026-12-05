@@ -9,9 +9,15 @@
     "lint": "tsc --noEmit",
     "db:push": "prisma db push",
     "db:generate": "prisma generate",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "test": "vitest run",
+    "warehouse:setup": "tsx scripts/warehouse-setup.ts",
+    "warehouse:sql": "tsx scripts/warehouse-setup.ts --print",
+    "warehouse:flush": "tsx scripts/warehouse-flush.ts",
+    "stripe:listen": "stripe listen --forward-to localhost:3000/api/stripe/webhook"
   },
   "dependencies": {
+    "@google-cloud/bigquery": "^9.6.1",
     "@prisma/client": "^6.19.3",
     "bcryptjs": "^3.0.3",
     "jose": "^6.2.19",
@@ -19,6 +25,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3",
+    "stripe": "^23.2.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -27,9 +34,12 @@
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "dotenv": "^18.0.10",
     "postcss": "^8.5.34",
     "prisma": "^6.19.3",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.9.3"
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   }
 }

@@ -25,6 +25,7 @@ const NAV = [
     ],
   },
   { section: "Suivi", items: [{ href: "/app/projects", label: "Projets & positions" }] },
+  { section: "Données", items: [{ href: "/app/data", label: "Qualité & entrepôt" }, { href: "/app/settings", label: "Plan & facturation" }] },
 ];
 
 type Usage = { used: number; limit: number; remaining: number };

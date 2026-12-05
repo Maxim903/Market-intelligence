@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { apiUser, HttpError, json, route } from "@/lib/api";
@@ -6,6 +7,8 @@ import { normalizeDomain } from "@/lib/format";
 import { assertCredits, getUsageSummary, recordUsage } from "@/lib/usage";
 import type { Feature } from "@/lib/plans";
 import * as dfs from "@/lib/dataforseo/services";
+import { recordIngestion } from "@/lib/warehouse/ingest";
+import { flushOutbox } from "@/lib/warehouse/flush";
 
 const ctxSchema = z.object({
   location: z.coerce.number().int().default(2250),
@@ -26,10 +29,7 @@ const handlers = {
     query: (b: { domain: string }) => b.domain,
     run: async (b: { domain: string }, ctx: z.infer<typeof ctxSchema>) => {
       const [overview, keywords] = await Promise.all([dfs.domainOverview(b.domain, ctx), dfs.rankedKeywords(b.domain, ctx, 100)]);
-      return {
-        data: { overview: overview.data, keywords: keywords.data },
-        meta: { cost: overview.meta.cost + keywords.meta.cost, cached: overview.meta.cached && keywords.meta.cached, mock: overview.meta.mock },
-      };
+      return dfs.combine({ overview: overview.data, keywords: keywords.data }, overview, keywords);
     },
   },
   competitors: {
@@ -67,7 +67,7 @@ const handlers = {
   },
 } as const;
 
-type Handler = { schema: z.ZodTypeAny; query: (b: never) => string; run: (b: never, ctx: z.infer<typeof ctxSchema>) => Promise<{ data: unknown; meta: { cost: number; cached: boolean; mock: boolean } }> };
+type Handler = { schema: z.ZodTypeAny; query: (b: never) => string; run: (b: never, ctx: z.infer<typeof ctxSchema>) => Promise<dfs.Result<unknown>> };
 
 export const POST = route(async (req: Request, { params }: { params: Promise<{ feature: string }> }) => {
   const { feature } = await params;
@@ -82,10 +82,13 @@ export const POST = route(async (req: Request, { params }: { params: Promise<{ f
 
   await assertCredits(user.id, user.plan, feature as Feature);
   const result = await h.run(body as never, ctx);
+  const query = h.query(body as never);
   await recordUsage(user.id, feature as Feature, { apiCost: result.meta.cost, cached: result.meta.cached });
-  await prisma.savedSearch.create({
-    data: { userId: user.id, feature, query: h.query(body as never), params: JSON.stringify(ctx) },
-  });
+  await prisma.savedSearch.create({ data: { userId: user.id, feature, query, params: JSON.stringify(ctx) } });
 
-  return json({ ...result, usage: await getUsageSummary(user.id, user.plan) });
+  // Journal + rapport qualité + mise en file pour BigQuery ; l'envoi se fait après la réponse.
+  const ingestionId = await recordIngestion({ userId: user.id, feature, query, ctx: feature === "backlinks" ? undefined : ctx, result });
+  if (ingestionId) after(() => flushOutbox().catch((e) => console.error("[warehouse] flush", e)));
+
+  return json({ data: result.data, meta: result.meta, quality: result.quality, usage: await getUsageSummary(user.id, user.plan) });
 });

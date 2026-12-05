@@ -50,6 +50,7 @@ export type GapKeyword = KeywordRow & {
 
 export type SerpEntry = {
   position: number;
+  rankGroup: number | null;
   type: string;
   domain: string | null;
   title: string | null;
@@ -105,3 +106,6 @@ export type MarketReport = {
 };
 
 export type Meta = { cost: number; cached: boolean; mock: boolean };
+
+/** Lot de lignes propres destiné à une table de l'entrepôt. */
+export type WarehouseBatch = { table: string; rows: Record<string, unknown>[] };

@@ -14,6 +14,14 @@ model User {
   passwordHash String
   plan         String       @default("free") // free | pro | agency
   createdAt    DateTime     @default(now())
+
+  // Abonnement Stripe (mis à jour uniquement par le webhook)
+  stripeCustomerId     String?   @unique
+  stripeSubscriptionId String?   @unique
+  subscriptionStatus   String?   // active | trialing | past_due | canceled | ...
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean   @default(false)
+  ingestions   IngestionLog[]
   projects     Project[]
   usage        UsageEvent[]
   searches     SavedSearch[]
@@ -91,4 +99,48 @@ model ApiCache {
   cost      Float    @default(0)
   expiresAt DateTime
   createdAt DateTime @default(now())
+}
+
+/** Journal des ingestions : rapport de qualité du nettoyage + statut de synchro entrepôt. */
+model IngestionLog {
+  id              String   @id // = ingestion_id dans BigQuery
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  feature         String
+  query           String?
+  apiCost         Float    @default(0)
+  mock            Boolean  @default(false)
+  cleanVersion    String
+  rowsIn          Int      @default(0)
+  rowsOut         Int      @default(0)
+  quality         String   @default("[]") // JSON QualitySnapshot[]
+  warehouseStatus String   @default("disabled") // disabled | pending | done | failed | skipped
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+}
+
+/** File d'attente (outbox) des lots à envoyer vers BigQuery. */
+model WarehouseOutbox {
+  id          String    @id @default(cuid())
+  ingestionId String
+  table       String
+  payload     String    // JSON des lignes déjà nettoyées et validées
+  rowCount    Int
+  status      String    @default("pending") // pending | done | failed
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  sentAt      DateTime?
+
+  @@index([status, createdAt])
+  @@index([ingestionId])
+}
+
+/** Événements Stripe déjà traités (idempotence du webhook). */
+model StripeEvent {
+  id          String   @id // evt_...
+  type        String
+  processedAt DateTime @default(now())
 }

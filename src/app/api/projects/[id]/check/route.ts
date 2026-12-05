@@ -1,9 +1,14 @@
+import { after } from "next/server";
 import { prisma } from "@/lib/db";
 import { apiUser, HttpError, json, route } from "@/lib/api";
 import { getOwnedProject, parseCompetitors } from "@/lib/projects";
 import { assertCredits, recordUsage } from "@/lib/usage";
 import { checkRanks } from "@/lib/dataforseo/services";
 import { isMockMode } from "@/lib/dataforseo/client";
+import { recordIngestion } from "@/lib/warehouse/ingest";
+import { flushOutbox } from "@/lib/warehouse/flush";
+import type { QualitySnapshot } from "@/lib/pipeline/quality";
+import type { WarehouseBatch } from "@/lib/dataforseo/types";
 
 type P = { params: Promise<{ id: string }> };
 
@@ -22,6 +27,10 @@ export const POST = route(async (_req: Request, { params }: P) => {
   const ctx = { location: project.location, language: project.language };
   let cost = 0;
   let done = 0;
+  let mock = false;
+  const quality: QualitySnapshot[] = [];
+  const sinks: WarehouseBatch[] = [];
+  const tracking: Record<string, unknown>[] = [];
   const errors: string[] = [];
 
   const queue = [...keywords];
@@ -30,6 +39,9 @@ export const POST = route(async (_req: Request, { params }: P) => {
       try {
         const r = await checkRanks(kw.keyword, domains, ctx);
         cost += r.meta.cost;
+        mock ||= r.meta.mock;
+        quality.push(...r.quality);
+        sinks.push(...r.sinks);
         let own = r.data[project.domain];
         if (isMockMode() && own.position == null) {
           // Démo : position simulée stable par mot-clé, avec une légère variation à chaque relevé.
@@ -42,6 +54,9 @@ export const POST = route(async (_req: Request, { params }: P) => {
         await prisma.rankSnapshot.create({
           data: { trackedKeywordId: kw.id, position: own.position, url: own.url, competitorRanks: JSON.stringify(comp) },
         });
+        const loc = { location_code: project.location, language_code: project.language, project_id: project.id, keyword: kw.keyword };
+        tracking.push({ ...loc, domain: project.domain, is_competitor: false, position: own.position, url: own.url });
+        for (const c of competitors) tracking.push({ ...loc, domain: c, is_competitor: true, position: r.data[c]?.position ?? null, url: r.data[c]?.url ?? null });
         done++;
       } catch (e) {
         errors.push(`${kw.keyword}: ${(e as Error).message}`);
@@ -51,5 +66,15 @@ export const POST = route(async (_req: Request, { params }: P) => {
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 
   await recordUsage(user.id, "rank_check", { units: done, apiCost: cost, cached: false });
+  if (done) {
+    const id = await recordIngestion({
+      userId: user.id,
+      feature: "rank_check",
+      query: project.domain,
+      ctx,
+      result: { meta: { cost, cached: false, mock }, quality, sinks: [...sinks, { table: "rank_tracking", rows: tracking }] },
+    });
+    if (id) after(() => flushOutbox().catch((e) => console.error("[warehouse] flush", e)));
+  }
   return json({ checked: done, errors });
 });
