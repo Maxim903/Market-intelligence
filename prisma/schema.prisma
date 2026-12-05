@@ -1,0 +1,94 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String?
+  passwordHash String
+  plan         String       @default("free") // free | pro | agency
+  createdAt    DateTime     @default(now())
+  projects     Project[]
+  usage        UsageEvent[]
+  searches     SavedSearch[]
+}
+
+model Project {
+  id         String           @id @default(cuid())
+  userId     String
+  user       User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name       String
+  domain     String
+  location   Int              @default(2250)
+  language   String           @default("fr")
+  competitors String          @default("[]") // JSON string[]
+  createdAt  DateTime         @default(now())
+  keywords   TrackedKeyword[]
+
+  @@index([userId])
+}
+
+model TrackedKeyword {
+  id        String         @id @default(cuid())
+  projectId String
+  project   Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  keyword   String
+  volume    Int?
+  difficulty Int?
+  createdAt DateTime       @default(now())
+  snapshots RankSnapshot[]
+
+  @@unique([projectId, keyword])
+}
+
+model RankSnapshot {
+  id               String         @id @default(cuid())
+  trackedKeywordId String
+  trackedKeyword   TrackedKeyword @relation(fields: [trackedKeywordId], references: [id], onDelete: Cascade)
+  position         Int?           // null = hors top 100
+  url              String?
+  competitorRanks  String         @default("{}") // JSON { domain: position|null }
+  checkedAt        DateTime       @default(now())
+
+  @@index([trackedKeywordId, checkedAt])
+}
+
+model UsageEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  feature   String
+  credits   Int
+  apiCost   Float    @default(0) // coût réel DataForSEO en USD
+  cached    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model SavedSearch {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  feature   String
+  query     String
+  params    String   @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model ApiCache {
+  key       String   @id
+  endpoint  String
+  payload   String
+  cost      Float    @default(0)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+}
